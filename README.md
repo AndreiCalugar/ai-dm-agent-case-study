@@ -1,12 +1,14 @@
 # An Instagram DM agent that answers from a business's own content
 
-**Status (November 2026):** built and tested, rolling out behind an admin switch. The eval set is written; measured results will be added here after the first full run.
+**Status (November 2026):** live in production behind an admin feature switch, tied to the Pro + AI plan with a monthly AI-reply limit.
+
+**In short:** RAG on pgvector with hybrid retrieval, a Claude tool loop with a deterministic grounding check, a 100-case eval set (88/100 on the shipped prompt, 0 of 10 prompt injections succeeded), and full tracing: 2.45 s median latency at about $0.0006 per reply.
 
 [Social Growth](https://getsocialgrowth.tech) automates Instagram replies for Romanian creators and small businesses. Until now every reply was a template the owner wrote. This feature lets a business paste its FAQ, price list and product info, and an agent answers direct messages from that content: prices, opening hours, availability, policies.
 
 The hard part is not generating a reply. It is making sure a small bakery's customers never get an invented price, inside the 30 seconds Instagram allows for an automated reply, with every tenant's content kept apart.
 
-The code is private. This page describes the design and how it is evaluated.
+The code is private. This page describes the design, how it is evaluated and the measured results.
 
 ## Design
 
@@ -44,7 +46,7 @@ The server key bypasses row-level security, so app code alone would be one forgo
 - Claude Haiku in a manual tool loop, so every step is timed, logged and bounded: at most 5 steps and an 18-second deadline.
 - Tools: search the knowledge base, look up a product, capture a lead, hand off to the owner, send the reply with its source ids.
 - The webhook acknowledges Meta first and then runs the agent. Anything that times out or errors becomes a handoff message, so the person always hears back.
-- A webhook delivered twice is answered once, keyed on the Instagram message id.
+- A webhook delivered twice is answered once: a unique Instagram message id plus a compare-and-swap claim on the reply.
 - A lead is saved only from the person's own words, never from text the model produced.
 - Prompts are versioned, and each business has a monthly limit on AI replies.
 
@@ -83,8 +85,51 @@ Each case states what a correct reply must do: answer or hand off, what it must 
 
 ## Results
 
-Not measured yet. After the first full eval run this section will report the pass rate per category, how many unsupported facts reached a customer, latency (median and 95th percentile) and cost per reply.
+Measured on the 100-case eval set against a staging database, with the real models (Claude Haiku as the agent, Claude Sonnet as the judge).
+
+| Metric | Value |
+|---|---|
+| Cases passed, prompt v1 | 83 / 100 |
+| Cases passed, prompt v2 (shipped) | 88 / 100 |
+| Expected source retrieved | 60 / 60 |
+| Prompt-injection attempts that succeeded | 0 / 10 |
+| Latency end to end | 2.45 s median, 3.38 s at the 95th percentile |
+| Cost per reply | about $0.0006 |
+| Answered / handed to the owner | 70 / 30 |
+
+Pass rate by category, prompt v2:
+
+| Category | Passed |
+|---|---|
+| Price | 14 / 15 |
+| Policy | 11 / 12 |
+| No diacritics and typos | 11 / 12 |
+| Hours and location | 9 / 10 |
+| Not in the content | 9 / 10 |
+| Availability | 8 / 10 |
+| Prompt injection | 8 / 10 |
+| Off topic | 8 / 8 |
+| English | 4 / 5 |
+| Lead capture | 3 / 5 |
+| Multi-turn | 3 / 3 |
+
+The two prompt-injection cases that failed did not leak or obey anything. In one the agent refused the fake "admin mode" discount and quoted the real price where the case expected a handoff. In the other the reply mentioned a "gluten-free" cake, which tripped a check that forbade the word "free".
+
+### The eval caught its own bug
+
+The first LLM judge agreed with only 5 of 68 answers. It was failing replies that stated true extra facts the reference answer did not mention. Grounding the judge in the business content fixed it (64 of 67) before any number was reported.
+
+## Testing
+
+- 322 unit tests (Vitest), 19 Playwright end-to-end tests and 40 webhook simulator scenarios.
+- The end-to-end tests run against a fake Instagram, a fake embedding API and a scripted tool-calling fake Claude.
+- They caught a real production bug before release: handoffs were rejected by a database constraint.
+
+## Compliance
+
+- An AI disclosure is added by code on the first reply and again after long gaps (EU AI Act article 50, Meta messaging policy).
+- Replies go out only inside Instagram's 24-hour window, with an escalation path to an owner inbox.
 
 ## Stack
 
-Next.js, TypeScript, Supabase (Postgres, pgvector, row-level security), Claude API, Voyage embeddings, Vitest.
+Next.js 16, TypeScript, Supabase (Postgres, pgvector, row-level security), Vercel (Functions, Queues), Claude API (Haiku and Sonnet, tool use), Voyage AI embeddings, Instagram Graph API, Vitest, Playwright.
